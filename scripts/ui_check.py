@@ -186,7 +186,7 @@ def record_swipes(w, h):
     rec = subprocess.Popen(
         ["docker", "exec", "android", "adb", "shell", "screenrecord",
          "--size", f"{rec_w}x{rec_h}", "--bit-rate", "4000000",
-         "--time-limit", "16", "/sdcard/swipe.mp4"],
+         "--time-limit", "10", "/sdcard/swipe.mp4"],
         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
     time.sleep(2)
     for _ in range(3):
@@ -199,12 +199,19 @@ def record_swipes(w, h):
         time.sleep(1.2)
     shot("03-after-swipes")
     try:
-        out, _ = rec.communicate(timeout=40)
+        out, _ = rec.communicate(timeout=25)
         if out.strip():
             print(f"screenrecord output: {out.strip()[:500]}")
     except subprocess.TimeoutExpired:
+        # docker exec/adb shell can hang after screenrecord ends;
+        # killing the local wrapper does not stop the on-device
+        # process. SIGINT it so the mp4 finalises, then judge by
+        # the pulled file (>50KB passes), not by the timeout.
+        print("screenrecord wrapper timed out; pkill -INT on device")
+        adb("shell", "pkill", "-INT", "screenrecord")
+        time.sleep(2)
         rec.kill()
-        fail("screenrecord did not finish within timeout")
+        note("screenrecord wrapper timed out; judged by pulled file")
     # Verify on-device first, then pull via container /tmp.
     ls = adb("shell", "ls", "-l", "/sdcard/swipe.mp4")
     print(f"on-device swipe.mp4: {ls.strip()}")
