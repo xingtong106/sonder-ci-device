@@ -85,10 +85,19 @@ jobs:
       - name: Automated UI checks (launch, PIN, screenshots, swipe recording)
         run: |
           mkdir -p evidence
+          set +e
           python3 scripts/ui_check.py evidence
+          RC=$?
+          set -e
           ls -lh evidence
+          {
+            echo "## UI selfcheck (exit $RC)"
+            cat evidence/report.md 2>/dev/null || echo "no report.md produced"
+          } >> "$GITHUB_STEP_SUMMARY"
+          exit $RC
 
       - name: Upload evidence artifact
+        if: always()
         uses: actions/upload-artifact@v4
         with:
           name: sonder-ui-evidence-${{ github.run_number }}
