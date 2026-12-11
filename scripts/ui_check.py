@@ -2,10 +2,26 @@
 """Automated UI checks for Sonder on the CI emulator.
 
 Runs on the GitHub Actions runner, drives the emulator through
-`docker exec android adb ...`. Produces screenshots and a swipe
-recording into the evidence directory given as argv[1].
-No real accounts are used; the app PIN is the local test PIN.
+`docker exec android adb ...`.
+
+Evidence retrieval notes (run 48827259113 post-mortem):
+- /sdcard lives on the EMULATOR filesystem, not the container's.
+  `docker cp android:/sdcard/x.png` therefore always fails.
+  Screenshots use `adb exec-out screencap -p` streamed straight to
+  the runner; recordings use `adb pull` into the container /tmp
+  first, then `docker cp` from there.
+- screenrecord at native 1440x3040 fails codec configuration on
+  the emulator; record at reduced size/bitrate, wait for the
+  time-limit to finish (file finalised), then pull.
+
+Hard judgement lines (DS selfcheck standard): screenshot <20KB,
+two consecutive page screenshots with identical MD5 (navigation
+did not happen), missing expected text, missing/tiny recording,
+FATAL EXCEPTION / ANR in this package's logcat -> FAIL, exit 1.
+Logcat is filtered by this package's pid so emulator boot noise
+is not blamed on the app.
 """
+import hashlib
 import os
 import re
 import subprocess
@@ -17,6 +33,14 @@ PIN = "123456"
 OUT = sys.argv[1] if len(sys.argv) > 1 else "evidence"
 os.makedirs(OUT, exist_ok=True)
 
+FAILURES = []
+SHOTS = []  # (name, path, md5, size)
+
+
+def fail(msg):
+    FAILURES.append(msg)
+    print(f"FAIL: {msg}")
+
 
 def adb(*args, check=False):
     cmd = ["docker", "exec", "android", "adb"] + list(args)
@@ -26,13 +50,68 @@ def adb(*args, check=False):
     return r.stdout
 
 
+def adb_binary(*args):
+    cmd = ["docker", "exec", "android", "adb"] + list(args)
+    r = subprocess.run(cmd, capture_output=True)
+    return r.returncode, r.stdout, r.stderr
+
+
+def verify_file(path, min_bytes, label):
+    if not os.path.isfile(path):
+        fail(f"{label}: file missing ({path})")
+        return 0
+    size = os.path.getsize(path)
+    print(f"{label}: {path} {size} bytes")
+    if size < min_bytes:
+        fail(f"{label}: {size} bytes < {min_bytes} minimum")
+    return size
+
+
 def shot(name):
-    adb("shell", "screencap", "-p", f"/sdcard/{name}.png")
-    subprocess.run(
-        ["docker", "cp", f"android:/sdcard/{name}.png", os.path.join(OUT, f"{name}.png")],
-        check=False,
-    )
-    print(f"screenshot {name}")
+    """Stream PNG straight from the emulator to the runner."""
+    path = os.path.join(OUT, f"{name}.png")
+    rc, data, err = adb_binary("exec-out", "screencap", "-p")
+    if rc != 0 or not data.startswith(b"\x89PNG"):
+        # Fallback: screencap on device, adb pull to container /tmp,
+        # then docker cp from the container filesystem.
+        print(f"exec-out screencap failed rc={rc} err={err[:200]!r}; trying pull path")
+        adb("shell", "screencap", "-p", f"/sdcard/{name}.png")
+        adb("pull", f"/sdcard/{name}.png", f"/tmp/{name}.png")
+        subprocess.run(["docker", "cp", f"android:/tmp/{name}.png", path],
+                       check=False)
+    else:
+        with open(path, "wb") as f:
+            f.write(data)
+    size = verify_file(path, 20 * 1024, f"screenshot {name}")
+    md5 = ""
+    if size:
+        md5 = hashlib.md5(open(path, "rb").read()).hexdigest()
+        if SHOTS and SHOTS[-1][2] == md5:
+            fail(f"screenshot {name} MD5 identical to {SHOTS[-1][0]} "
+                 f"(navigation/action had no effect)")
+    SHOTS.append((name, path, md5, size))
+    return path
+
+
+def ui_texts():
+    adb("shell", "uiautomator", "dump", "/sdcard/ui.xml")
+    xml = adb("shell", "cat", "/sdcard/ui.xml")
+    return xml, [t.strip() for t in re.findall(r'text="([^"]*)"', xml) if t.strip()]
+
+
+def expect_text(page, needles):
+    xml, texts = ui_texts()
+    with open(os.path.join(OUT, f"{page}-ui.xml"), "w") as f:
+        f.write(xml)
+    if not texts:
+        fail(f"{page}: UI tree has no text at all")
+        return
+    for needle in needles:
+        if not any(needle in t for t in texts):
+            fail(f"{page}: expected text {needle!r} not in UI tree "
+                 f"(saw: {texts[:12]})")
+        else:
+            print(f"{page}: expected text {needle!r} present")
 
 
 def screen_size():
@@ -58,8 +137,6 @@ def dump_bounds_for_text(text):
 
 
 def unlock_pin(w, h):
-    """Tap the PIN digits. Prefer accessibility bounds; fall back to a
-    standard 3x4 keypad grid in the lower half of the screen."""
     for digit in PIN:
         pos = dump_bounds_for_text(digit)
         if pos:
@@ -78,48 +155,101 @@ def unlock_pin(w, h):
     time.sleep(2.5)
 
 
+def record_swipes(w, h):
+    """Reduced-size recording; wait for finalisation, then pull."""
+    rec_w = 720
+    rec_h = max(2, int(h * rec_w / w) // 2 * 2)  # even height for codec
+    print(f"recording at {rec_w}x{rec_h}")
+    rec = subprocess.Popen(
+        ["docker", "exec", "android", "adb", "shell", "screenrecord",
+         "--size", f"{rec_w}x{rec_h}", "--bit-rate", "4000000",
+         "--time-limit", "16", "/sdcard/swipe.mp4"],
+        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    time.sleep(2)
+    for _ in range(3):
+        adb("shell", "input", "swipe", str(w // 2), str(int(h * 0.75)),
+            str(w // 2), str(int(h * 0.30)), "450")
+        time.sleep(1.2)
+    for _ in range(2):
+        adb("shell", "input", "swipe", str(w // 2), str(int(h * 0.30)),
+            str(w // 2), str(int(h * 0.75)), "450")
+        time.sleep(1.2)
+    shot("03-after-swipes")
+    try:
+        out, _ = rec.communicate(timeout=40)
+        if out.strip():
+            print(f"screenrecord output: {out.strip()[:500]}")
+    except subprocess.TimeoutExpired:
+        rec.kill()
+        fail("screenrecord did not finish within timeout")
+    # Verify on-device first, then pull via container /tmp.
+    ls = adb("shell", "ls", "-l", "/sdcard/swipe.mp4")
+    print(f"on-device swipe.mp4: {ls.strip()}")
+    adb("pull", "/sdcard/swipe.mp4", "/tmp/swipe.mp4")
+    path = os.path.join(OUT, "swipe.mp4")
+    subprocess.run(["docker", "cp", "android:/tmp/swipe.mp4", path],
+                   check=False)
+    verify_file(path, 50 * 1024, "swipe recording")
+
+
+def collect_logcat():
+    pid = adb("shell", "pidof", "-s", PKG).strip()
+    print(f"package pid: {pid or 'not running'}")
+    if pid:
+        log = adb("logcat", "-d", f"--pid={pid}", "-t", "2000")
+    else:
+        fail(f"{PKG} not running at logcat collection (crashed?)")
+        log = adb("logcat", "-d", "-t", "400")
+    with open(os.path.join(OUT, "logcat-tail.txt"), "w") as f:
+        f.write(log)
+    markers = [ln for ln in log.splitlines()
+               if "FATAL EXCEPTION" in ln or "SIGSEGV" in ln
+               or ("ANR in" in ln and PKG in ln)]
+    for ln in markers[:20]:
+        fail(f"logcat marker: {ln.strip()[:200]}")
+    dropped = [ln for ln in log.splitlines() if "Skipped" in ln and "frames" in ln]
+    for ln in dropped[:5]:
+        print(f"jank note: {ln.strip()[:200]}")
+    return markers
+
+
 def main():
     w, h = screen_size()
     print(f"screen {w}x{h}")
     adb("shell", "monkey", "-p", PKG, "-c", "android.intent.category.LAUNCHER", "1")
     time.sleep(6)
     shot("01-launch")
+    expect_text("01-launch", ["Sonder"])
     unlock_pin(w, h)
     shot("02-after-pin")
-    # Swipe recording on the main list (scroll transparency / jank check)
-    rec = subprocess.Popen(
-        ["docker", "exec", "android", "adb", "shell", "screenrecord",
-         "--time-limit", "18", "/sdcard/swipe.mp4"]
-    )
-    time.sleep(2)
-    for i in range(3):
-        adb("shell", "input", "swipe", str(w // 2), str(int(h * 0.75)),
-            str(w // 2), str(int(h * 0.30)), "450")
-        time.sleep(1.2)
-    for i in range(2):
-        adb("shell", "input", "swipe", str(w // 2), str(int(h * 0.30)),
-            str(w // 2), str(int(h * 0.75)), "450")
-        time.sleep(1.2)
-    shot("03-after-swipes")
-    rec.wait(timeout=40)
-    subprocess.run(["docker", "cp", "android:/sdcard/swipe.mp4",
-                    os.path.join(OUT, "swipe.mp4")], check=False)
-    # Bottom dock sweep: tap across the dock area, screenshot each stop
+    expect_text("02-after-pin", [])
+    record_swipes(w, h)
     for i, fx in enumerate([0.12, 0.32, 0.52, 0.72, 0.90], start=4):
         tap(w * fx, h * 0.955, wait=2.0)
         shot(f"{i:02d}-dock-{i-3}")
-    # Logcat tail for crash check
-    log = adb("logcat", "-d", "-t", "400")
-    with open(os.path.join(OUT, "logcat-tail.txt"), "w") as f:
-        f.write(log)
-    crashes = [ln for ln in log.splitlines()
-               if "FATAL EXCEPTION" in ln or "SIGSEGV" in ln]
+        expect_text(f"{i:02d}-dock-{i-3}", [])
+    markers = collect_logcat()
+
+    verdict = "PASS" if not FAILURES else "FAIL"
     with open(os.path.join(OUT, "summary.txt"), "w") as f:
-        f.write(f"screen={w}x{h}\npackage={PKG}\n")
-        f.write(f"crash_markers={len(crashes)}\n")
-        for ln in crashes[:20]:
-            f.write(ln + "\n")
-    print("ui checks done")
+        f.write(f"verdict={verdict}\nscreen={w}x{h}\npackage={PKG}\n")
+        f.write(f"screenshots={len(SHOTS)}\n")
+        for name, path, md5, size in SHOTS:
+            f.write(f"shot {name} {size}B md5={md5}\n")
+        f.write(f"crash_markers={len(markers)}\n")
+        f.write(f"failures={len(FAILURES)}\n")
+        for msg in FAILURES:
+            f.write(f"FAIL {msg}\n")
+    with open(os.path.join(OUT, "report.md"), "w") as f:
+        f.write(f"# Sonder CI selfcheck: {verdict}\n\n")
+        f.write("| shot | bytes | md5 |\n|---|---|---|\n")
+        for name, path, md5, size in SHOTS:
+            f.write(f"| {name} | {size} | {md5[:12]} |\n")
+        f.write("\n## Failures\n\n")
+        f.write("\n".join(f"- {m}" for m in FAILURES) or "- none")
+        f.write("\n")
+    print(f"ui checks done: {verdict} ({len(FAILURES)} failures)")
+    sys.exit(0 if not FAILURES else 1)
 
 
 if __name__ == "__main__":
