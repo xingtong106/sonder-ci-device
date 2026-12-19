@@ -1,0 +1,526 @@
+#!/usr/bin/env python3
+"""Sonder 星瞳版 universal (arm64+x86_64) acceptance walk on CI emulator.
+
+Evidence-first, but NOT evidence-only: run 50461164355 proved the old
+script could report success while every tap landed on the launcher
+(monkey launch was never verified, label misses fell back to blind
+coordinates, and the exit code was always 0).
+
+Hard rules now:
+- After launch, poll dumpsys focus/resumed-activity + pidof until the
+  foreground package is PKG; if it never is, FAIL and abort before
+  any tap. Same foreground check before/after every tap, swipe,
+  back and text input, and logged at every screenshot.
+- Taps go through semantics bounds only. There are no coordinate
+  fallbacks: a required label that is not found is recorded as FAIL
+  (state-dependent steps are explicitly optional) and the final
+  exit code is non-zero if any FAIL was recorded.
+- Full logcat is captured from before launch (cleared first) to the
+  end/abort, not just a tail; logcat-tail.txt is derived from it.
+"""
+import hashlib, os, re, subprocess, sys, time, traceback
+
+PKG = "com.yulan.sonder.xingtong"
+OUT = sys.argv[1] if len(sys.argv) > 1 else "evidence"
+APK = sys.argv[2] if len(sys.argv) > 2 else "/tmp/app.apk"
+os.makedirs(OUT, exist_ok=True)
+LOG = []
+FAILURES = []
+W = H = 0
+EXPECT_APP = False          # True once launch has been attempted
+CURRENT_REC = None
+LOGCAT_PROC = None
+LOGCAT_FILE = None
+FINALIZED = False
+
+
+class WalkAbort(Exception):
+    """App is not in the foreground; continuing would tap other apps."""
+
+
+def log(msg):
+    print(msg, flush=True)
+    LOG.append(msg)
+
+
+def fail(msg):
+    log("FAIL: " + msg)
+    FAILURES.append(msg)
+
+
+def adb(*args, timeout=120):
+    r = subprocess.run(["adb"] + list(args), capture_output=True,
+                       text=True, timeout=timeout)
+    return r.returncode, (r.stdout or "") + (r.stderr or "")
+
+
+def sh(cmd, timeout=60):
+    return adb("shell", cmd, timeout=timeout)
+
+
+def md5(p):
+    return hashlib.md5(open(p, "rb").read()).hexdigest() if os.path.isfile(p) else ""
+
+
+# ---------------------------------------------------------------- foreground
+def foreground():
+    """Return (in_foreground, pid, focus_lines) for PKG."""
+    _, win = sh("dumpsys window | grep -E 'mCurrentFocus|mFocusedApp'")
+    _, act = sh("dumpsys activity activities | "
+                "grep -E 'topResumedActivity|mResumedActivity|ResumedActivity:' | head -5")
+    _, pid = sh(f"pidof {PKG}")
+    lines = [l.strip() for l in (win + "\n" + act).splitlines() if l.strip()]
+    # mFocusedApp / topResumedActivity name the resumed app even when a
+    # keyboard or permission window holds mCurrentFocus, so PKG on any
+    # of these lines means the app is foreground; PKG merely existing
+    # in the back stack does not appear on any of them.
+    in_fg = any(PKG in l for l in lines)
+    return in_fg, pid.strip(), lines
+
+
+def require_foreground(step, timeout=0):
+    """Abort the walk unless PKG is foreground with a live pid."""
+    deadline = time.time() + timeout
+    while True:
+        in_fg, pid, lines = foreground()
+        if in_fg and pid:
+            log(f"foreground ok [{step}]: {PKG} pid={pid}")
+            return pid
+        if time.time() >= deadline:
+            break
+        time.sleep(2)
+    fail(f"[{step}] {PKG} not foreground (pid={pid or 'none'}); "
+         f"focus={lines}")
+    shot(f"FAIL-not-foreground-{step}", check_fg=False)
+    raise WalkAbort(step)
+
+
+def relaunch(step):
+    log(f"relaunching {PKG} after [{step}]")
+    rc, out = sh(f"monkey -p {PKG} -c android.intent.category.LAUNCHER 1")
+    log(f"monkey relaunch rc={rc}: {out.strip()[-300:]}")
+    require_foreground(step + "-relaunch", timeout=30)
+
+
+# ---------------------------------------------------------------- evidence
+def shot(name, check_fg=True):
+    p = os.path.join(OUT, name + ".png")
+    r = subprocess.run(["adb", "exec-out", "screencap", "-p"],
+                       capture_output=True)
+    if r.stdout.startswith(b"\x89PNG"):
+        open(p, "wb").write(r.stdout)
+    log(f"shot {name}: {os.path.getsize(p) if os.path.isfile(p) else 0}B "
+        f"md5={md5(p)[:12]}")
+    if EXPECT_APP and check_fg:
+        in_fg, pid, lines = foreground()
+        log(f"foreground at {name}: in_fg={in_fg} pid={pid or 'none'}")
+        if not (in_fg and pid):
+            fail(f"shot {name}: app not foreground (pid={pid or 'none'}); "
+                 f"focus={lines}")
+    dump(name)
+    return p
+
+
+def dump(name):
+    sh("uiautomator dump /sdcard/ui.xml", timeout=60)
+    _, xml = adb("shell", "cat", "/sdcard/ui.xml")
+    open(os.path.join(OUT, name + ".xml"), "w").write(xml)
+    texts = []
+    for t in re.findall(r'(?:text|content-desc)="([^"]+)"', xml):
+        t = t.strip()
+        if t and t not in texts:
+            texts.append(t)
+    open(os.path.join(OUT, name + ".texts.txt"), "w").write("\n".join(texts))
+    log(f"texts {name}: {' | '.join(texts[:40])}")
+    return xml, texts
+
+
+def nodes(xml):
+    out = []
+    for chunk in xml.split("<node")[1:]:
+        label = ""
+        for attr in ("content-desc", "text"):
+            m = re.search(attr + r'="([^"]*)"', chunk)
+            if m and m.group(1).strip():
+                label = m.group(1).strip()
+                break
+        b = re.search(r'bounds="\[(\d+),(\d+)\]\[(\d+),(\d+)\]"', chunk)
+        if label and b:
+            x1, y1, x2, y2 = map(int, b.groups())
+            out.append((label, (x1 + x2) // 2, (y1 + y2) // 2,
+                        x2 - x1, y2 - y1))
+    return out
+
+
+# ---------------------------------------------------------------- actions
+def tap_xy(x, y, why):
+    require_foreground("tap-" + why)
+    log(f"tap {why} @({x},{y})")
+    sh(f"input tap {x} {y}")
+    time.sleep(1.6)
+
+
+def tap_label(name, substrings, wait=2.2, required=True, quiet=False):
+    """Tap by semantics label only; no coordinate fallback, ever."""
+    require_foreground(name + "-before")
+    xml, _ = dump("pre-" + name)
+    cands = nodes(xml)
+    for s in substrings:
+        hits = [c for c in cands if c[0] == s] or \
+               [c for c in cands if s in c[0]]
+        if hits:
+            hits.sort(key=lambda c: c[3] * c[4])
+            _, x, y, _, _ = hits[0]
+            tap_xy(x, y, f"{name} label~{s}")
+            time.sleep(wait)
+            require_foreground(name + "-after", timeout=5)
+            return True
+    msg = f"tap {name}: label {substrings} NOT FOUND (no fallback tap)"
+    if required:
+        fail(msg)
+    elif not quiet:
+        log("OPTIONAL " + msg)
+    return False
+
+
+def tap_label_scroll(name, substrings, wait=2.2, required=True, swipes=3):
+    """Label tap, scrolling the (verified-foreground) page to find it."""
+    for i in range(swipes + 1):
+        if tap_label(name, substrings, wait=wait, required=False, quiet=True):
+            return True
+        if i < swipes:
+            swipe(0.5, 0.8, 0.5, 0.4, 900)
+            shot(f"{name}-scroll{i}")
+    msg = f"tap {name}: label {substrings} NOT FOUND after {swipes} scrolls"
+    if required:
+        fail(msg)
+    else:
+        log("OPTIONAL " + msg)
+    return False
+
+
+def swipe(x1, y1, x2, y2, ms=600):
+    require_foreground("swipe")
+    sh(f"input swipe {int(W*x1)} {int(H*y1)} {int(W*x2)} {int(H*y2)} {ms}")
+    time.sleep(1.4)
+    require_foreground("swipe-after", timeout=5)
+
+
+def back(step="back"):
+    require_foreground(step + "-before")
+    sh("input keyevent 4")
+    time.sleep(1.6)
+    in_fg, pid, lines = foreground()
+    if in_fg and pid:
+        log(f"foreground ok [{step}-after]: {PKG} pid={pid}")
+        return True
+    # Backing out to the launcher (or a crash on back) must not turn
+    # into blind taps on other apps: record it, relaunch, re-verify.
+    fail(f"[{step}] back left the app (pid={pid or 'none'}); focus={lines}")
+    relaunch(step)
+    return False
+
+
+def input_text(text, step):
+    require_foreground(step + "-before")
+    sh(f"input text {text}")
+    time.sleep(1.5)
+    require_foreground(step + "-after", timeout=5)
+
+
+class Rec:
+    def __init__(self, name):
+        global CURRENT_REC
+        self.name = name
+        self.dev = f"/sdcard/{name}.mp4"
+        self.proc = subprocess.Popen(
+            ["adb", "shell", "screenrecord", "--size", "720x1280",
+             "--bit-rate", "2000000", "--time-limit", "170", self.dev],
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        CURRENT_REC = self
+        log(f"record start {name}")
+        time.sleep(1.0)
+
+    def stop(self):
+        global CURRENT_REC
+        if CURRENT_REC is self:
+            CURRENT_REC = None
+        sh("killall -2 screenrecord")
+        time.sleep(2.5)
+        try:
+            self.proc.wait(timeout=15)
+        except Exception:
+            self.proc.kill()
+        p = os.path.join(OUT, self.name + ".mp4")
+        adb("pull", self.dev, p)
+        size = os.path.getsize(p) if os.path.isfile(p) else 0
+        log(f"record stop {self.name}: {size}B md5={md5(p)}")
+        if size < 20000:
+            fail(f"recording {self.name} too small: {size}B")
+        return size
+
+
+# ---------------------------------------------------------------- logcat
+def start_logcat():
+    """Clear, then capture the whole run from before launch."""
+    global LOGCAT_PROC, LOGCAT_FILE
+    sh("logcat -c")
+    LOGCAT_FILE = open(os.path.join(OUT, "logcat-full.txt"), "w")
+    LOGCAT_PROC = subprocess.Popen(
+        ["adb", "logcat", "-v", "threadtime"],
+        stdout=LOGCAT_FILE, stderr=subprocess.STDOUT)
+    log("logcat full capture started (cleared before launch)")
+
+
+def stop_logcat():
+    global LOGCAT_PROC, LOGCAT_FILE
+    if LOGCAT_PROC is not None:
+        LOGCAT_PROC.terminate()
+        try:
+            LOGCAT_PROC.wait(timeout=10)
+        except Exception:
+            LOGCAT_PROC.kill()
+        LOGCAT_PROC = None
+    if LOGCAT_FILE is not None:
+        LOGCAT_FILE.close()
+        LOGCAT_FILE = None
+    full = os.path.join(OUT, "logcat-full.txt")
+    lines = []
+    if os.path.isfile(full):
+        lines = open(full, errors="replace").read().splitlines()
+    open(os.path.join(OUT, "logcat-tail.txt"), "w").write(
+        "\n".join(lines[-3000:]))
+    log(f"logcat full: {len(lines)} lines "
+        f"({os.path.getsize(full) if os.path.isfile(full) else 0}B)")
+    fatals = [l for l in lines
+              if re.search(r"FATAL EXCEPTION|ANR in|SIGSEGV|Fatal signal", l)]
+    log(f"logcat fatal markers: {len(fatals)}")
+    for l in fatals[:10]:
+        log("FATAL: " + l[:300])
+    ours = [l for l in fatals if PKG in l] + \
+           [l for l in lines if f"Process: {PKG}" in l]
+    if ours:
+        fail(f"logcat shows crash of {PKG}: {ours[0][:300]}")
+
+
+def finalize(code):
+    global FINALIZED
+    if FINALIZED:
+        return code
+    FINALIZED = True
+    try:
+        if CURRENT_REC is not None:
+            CURRENT_REC.stop()
+    except Exception:
+        log("finalize: stopping recording failed\n" + traceback.format_exc())
+    try:
+        stop_logcat()
+    except Exception:
+        log("finalize: stopping logcat failed\n" + traceback.format_exc())
+    if code == 0 and FAILURES:
+        code = 1
+    result = "PASS" if code == 0 and not FAILURES else "FAIL"
+    log(f"RESULT: {result} exit={code} failures={len(FAILURES)}")
+    open(os.path.join(OUT, "FAILURES.txt"), "w").write(
+        "\n".join(FAILURES) + ("\n" if FAILURES else ""))
+    open(os.path.join(OUT, "RESULT.txt"), "w").write(
+        f"{result}\nexit={code}\nfailures={len(FAILURES)}\n")
+    open(os.path.join(OUT, "walk-log.txt"), "w").write("\n".join(LOG))
+    return code
+
+
+# ---------------------------------------------------------------- walk
+def walk():
+    global W, H, EXPECT_APP
+    _, abi = sh("getprop ro.product.cpu.abilist")
+    _, abi64 = sh("getprop ro.product.cpu.abilist64")
+    _, rel = sh("getprop ro.build.version.release")
+    _, trans = sh("ls /system/lib64/ 2>/dev/null | grep -iE 'ndk_translation|houdini' ; "
+                  "getprop ro.dalvik.vm.native.bridge; getprop ro.enable.native.bridge.exec")
+    log(f"android={rel.strip()} abilist={abi.strip()} abilist64={abi64.strip()}")
+    log(f"translation: {trans.strip()}")
+    _, size = sh("wm size")
+    m = re.search(r"(\d+)x(\d+)", size)
+    W, H = (int(m.group(1)), int(m.group(2))) if m else (1080, 2400)
+    log(f"screen {W}x{H}")
+
+    rc, out = adb("install", "-r", APK, timeout=300)
+    log(f"install rc={rc}: {out.strip()[-500:]}")
+    _, path = sh(f"pm path {PKG}")
+    log(f"pm path: {path.strip()}")
+    if rc != 0 or PKG not in path:
+        fail(f"install failed rc={rc}")
+        open(os.path.join(OUT, "INSTALL-FAILED.txt"), "w").write(out)
+        shot("00-install-failed-home", check_fg=False)
+        return 2
+    _, dump_pkg = sh(f"dumpsys package {PKG} | grep -E 'primaryCpuAbi|versionName|versionCode' | head -5")
+    log(f"package: {dump_pkg.strip()}")
+
+    # Recording self-test before the long walk (validate-then-record).
+    r = Rec("seg0-record-selftest")
+    time.sleep(4)
+    r.stop()  # stop() records FAIL if the clip is implausibly small
+
+    start_logcat()
+    rec = Rec("seg1-launch-invite-lock")
+    EXPECT_APP = True
+    t0 = time.time()
+    rc, out = sh(f"monkey -p {PKG} -c android.intent.category.LAUNCHER 1")
+    log(f"monkey launch rc={rc}: {out.strip()[-500:]}")
+    if rc != 0:
+        fail(f"monkey launch rc={rc}")
+    # The 50461164355 lesson: never tap anything until the app is
+    # verifiably foreground with a live pid.
+    require_foreground("launch", timeout=30)
+    log(f"launch verified t+{time.time()-t0:.1f}s")
+    shot("01-first-screen")
+    if tap_label("empty-bind", ["绑定"], required=False):
+        _, texts = dump("02-empty-bind-result")
+        joined = " ".join(texts)
+        if not any(k in joined for k in ("先填", "邀请码", "不能为空", "请输入")):
+            fail(f"empty invite code gave no explicit feedback; texts={texts[:20]}")
+    shot("02-empty-bind-result")
+    tap_label("skip-invite", ["先跳过", "跳过"], required=False)
+    shot("03-after-skip")
+    for i in range(4):
+        require_foreground(f"onboard-step{i}")
+        _, texts = dump(f"03b-step{i}")
+        joined = " ".join(texts)
+        if any(k in joined for k in ("聊天", "conversations")) and "星瞳" in joined:
+            break
+        if any(k in joined for k in ("应用锁", "输入密码", "解锁", "PIN")):
+            fail("new install shows app-lock/PIN screen; lock must default OFF with no default PIN")
+            shot("04-lock")
+            for d in "123456":
+                if not tap_label(f"pin-{d}", [d], wait=0.5):
+                    raise WalkAbort(f"pin-{d} label not found; cannot unlock")
+            time.sleep(2)
+            require_foreground("after-pin", timeout=10)
+            shot("05-after-pin")
+            continue
+        if not tap_label(f"onboard-{i}",
+                         ["开始使用", "开始", "下一步", "跳过", "知道了", "进入"],
+                         required=False):
+            break
+        shot(f"03c-onboard-{i}")
+    require_foreground("main-entry", timeout=10)
+    shot("06-main-entry")
+    _, texts = dump("06-main-entry")
+    dock = [k for k in ("聊天", "星辰集", "发现", "我的")
+            if any(k in t for t in texts)]
+    if len(dock) < 2 and not ("聊天" in " ".join(texts)
+                              and "星瞳" in " ".join(texts)):
+        fail(f"main entry not reached; dock labels found={dock}, "
+             f"texts={texts[:20]}")
+    rec.stop()
+
+    rec = Rec("seg2-chat-list-send")
+    tap_label("dock-chat", ["聊天"])
+    shot("07-chat-list")
+    swipe(0.5, 0.75, 0.5, 0.35, 900)
+    shot("08-chat-list-scrolled")
+    swipe(0.5, 0.35, 0.5, 0.75, 900)
+    tap_label_scroll("open-xingtong", ["星瞳"])
+    shot("09-chat-page")
+    if tap_label("chat-input", ["输入", "说点什么", "消息"]):
+        input_text("hi", "chat-input-text")
+    shot("10-chat-keyboard-typed")
+    tap_label("send", ["发送"], wait=4)
+    shot("11-after-send")
+    _, texts = dump("11-after-send")
+    joined = " ".join(texts)
+    if not any(k in joined for k in ("hi", "发送中", "失败", "重试", "未配置", "线路")):
+        fail(f"send gave no visible feedback; texts={texts[:20]}")
+    # Second send tap per checklist; the button may legitimately be
+    # gone after a successful send, so absence is noted, not failed.
+    tap_label("send-again", ["发送"], wait=3, required=False)
+    shot("12-after-send2")
+    back("chat-back-1")
+    back("chat-back-2")
+    shot("13-back-to-list")
+    rec.stop()
+
+    rec = Rec("seg3-stars-discover-mine-music")
+    tap_label("dock-stars", ["星辰集"])
+    shot("14-stars")
+    swipe(0.5, 0.75, 0.5, 0.35, 900)
+    shot("15-stars-scrolled")
+    tap_label("dock-discover", ["发现"])
+    shot("16-discover")
+    _, texts = dump("16-discover")
+    menus = sum(1 for t in texts if t.strip() in ("Menu", "≡", "菜单"))
+    if menus > 1:
+        fail(f"discover shows {menus} Menu entries, expected single Menu")
+    swipe(0.5, 0.75, 0.5, 0.35, 900)
+    shot("17-discover-scrolled")
+    swipe(0.5, 0.35, 0.5, 0.75, 900)
+    tap_label_scroll("discover-unplayed", ["未播放"], wait=3)
+    shot("18-discover-unplayed-result")
+    tap_label("dock-mine", ["我的"])
+    shot("19-mine")
+    tap_label_scroll("mine-music", ["音乐"], wait=3)
+    shot("20-music-entry-result")
+    tap_label_scroll("music-choose-partner", ["星瞳"], wait=3)
+    shot("21-music-after-choose")
+    back("music-back")
+    shot("22-after-music-back")
+    rec.stop()
+
+    rec = Rec("seg4-settings-model-theme-permissions")
+    tap_label("dock-mine2", ["我的"])
+    tap_label_scroll("open-settings", ["设置"], wait=3)
+    shot("23-settings")
+    swipe(0.5, 0.8, 0.5, 0.4, 900)
+    shot("24-settings-scrolled")
+    swipe(0.5, 0.4, 0.5, 0.8, 900)
+    tap_label_scroll("model-entry", ["线路与模型", "模型", "Provider", "API"],
+                     wait=3)
+    shot("25-model-entry")
+    swipe(0.5, 0.8, 0.5, 0.4, 900)
+    shot("26-model-entry-scrolled")
+    back("model-back")
+    shot("27-back-settings")
+    tap_label_scroll("open-theme", ["主题"], wait=3)
+    shot("28-theme")
+    swipe(0.5, 0.8, 0.5, 0.4, 900)
+    shot("29-theme-scrolled")
+    back("theme-back")
+    tap_label_scroll("open-permissions", ["权限管理", "权限"], wait=3)
+    shot("30-permissions")
+    swipe(0.5, 0.8, 0.5, 0.4, 900)
+    shot("31-permissions-scrolled")
+    back("permissions-back")
+    rec.stop()
+
+    rec = Rec("seg5-round2-recheck")
+    tap_label("dock-chat2", ["聊天"])
+    shot("32-round2-chat-list")
+    tap_label("dock-discover2", ["发现"])
+    shot("33-round2-discover")
+    tap_label("dock-stars2", ["星辰集"])
+    shot("34-round2-stars")
+    tap_label("dock-mine3", ["我的"])
+    tap_label_scroll("open-settings2", ["设置"], wait=3)
+    shot("35-round2-settings")
+    rec.stop()
+
+    pid = require_foreground("end", timeout=5)
+    log(f"pid at end: {pid}")
+    return 1 if FAILURES else 0
+
+
+def main():
+    code = 1
+    try:
+        code = walk()
+    except WalkAbort as e:
+        log(f"walk aborted: {e}")
+        code = 1
+    except Exception:
+        fail("unexpected exception:\n" + traceback.format_exc())
+        code = 1
+    return finalize(code)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
