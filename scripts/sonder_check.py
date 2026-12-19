@@ -206,8 +206,21 @@ def swipe(x1, y1, x2, y2, ms=600):
     require_foreground("swipe-after", timeout=5)
 
 
+def at_root(step):
+    """Root pages show the 4-entry dock; back there exits the app
+    (run 50487582876: chat-back/music-back left to launcher)."""
+    _, texts = dump("pre-" + step)
+    dock = [k for k in ("聊天", "星辰集", "发现", "我的")
+            if any(t.strip() == k for t in texts)]
+    return len(dock) >= 3
+
+
 def back(step="back"):
     require_foreground(step + "-before")
+    if at_root(step):
+        log(f"back [{step}] skipped: already at root (dock visible), "
+            f"back would exit the app")
+        return True
     sh("input keyevent 4")
     time.sleep(1.6)
     in_fg, pid, lines = foreground()
@@ -386,7 +399,11 @@ def walk():
         require_foreground(f"onboard-step{i}")
         _, texts = dump(f"03b-step{i}")
         joined = " ".join(texts)
-        if any(k in joined for k in ("聊天", "conversations")) and "星瞳" in joined:
+        # 0.5.28 chat list is a true empty state (seed sessions gone):
+        # "还没有人走进来 / 查看演示会话 / 问 AI", no 星瞳 session.
+        if any(k in joined for k in ("聊天", "conversations")) and \
+                any(k in joined for k in ("还没有人走进来", "查看演示会话",
+                                          "星辰集", "星瞳")):
             break
         if any(k in joined for k in ("应用锁", "输入密码", "解锁", "PIN")):
             fail("new install shows app-lock/PIN screen; lock must default OFF with no default PIN")
@@ -409,7 +426,9 @@ def walk():
     dock = [k for k in ("聊天", "星辰集", "发现", "我的")
             if any(k in t for t in texts)]
     if len(dock) < 2 and not ("聊天" in " ".join(texts)
-                              and "星瞳" in " ".join(texts)):
+                              and any(k in " ".join(texts) for k in
+                                      ("还没有人走进来", "查看演示会话",
+                                       "星瞳"))):
         fail(f"main entry not reached; dock labels found={dock}, "
              f"texts={texts[:20]}")
     rec.stop()
@@ -420,8 +439,16 @@ def walk():
     swipe(0.5, 0.75, 0.5, 0.35, 900)
     shot("08-chat-list-scrolled")
     swipe(0.5, 0.35, 0.5, 0.75, 900)
-    tap_label_scroll("open-xingtong", ["星瞳"])
+    # Empty state: enter via 查看演示会话 (0.5.28 expectation); fall
+    # back to a real 星瞳 session if one exists. Demo entry may land
+    # on a demo list first, so tap 星瞳 once more if no input yet.
+    if not tap_label("open-demo", ["查看演示会话"], required=False):
+        tap_label_scroll("open-xingtong", ["星瞳"])
     shot("09-chat-page")
+    _, texts = dump("09-chat-page")
+    if not any(k in " ".join(texts) for k in ("输入", "说点什么", "发送")):
+        tap_label_scroll("open-demo-xingtong", ["星瞳"], required=False)
+        shot("09b-chat-page")
     if tap_label("chat-input", ["输入", "说点什么", "消息"]):
         input_text("hi", "chat-input-text")
     shot("10-chat-keyboard-typed")
@@ -464,6 +491,37 @@ def walk():
     shot("21-music-after-choose")
     back("music-back")
     shot("22-after-music-back")
+    rec.stop()
+
+    # 动态/信件/工具三页 (run1 never entered; scroll under recording
+    # so frame review can check ghosting/flash/jank).
+    rec = Rec("seg3b-dynamic-letters-tools")
+    tap_label("dock-discover3", ["发现"])
+    tap_label_scroll("open-dynamic", ["动态&#10;", "看动态", "动态"],
+                     wait=3)
+    shot("22b-dynamic")
+    swipe(0.5, 0.75, 0.5, 0.35, 900)
+    shot("22c-dynamic-scrolled")
+    swipe(0.5, 0.75, 0.5, 0.35, 900)
+    shot("22d-dynamic-scrolled2")
+    back("dynamic-back")
+    tap_label("dock-discover4", ["发现"], required=False)
+    tap_label_scroll("open-letters", ["信件"], wait=3)
+    shot("22e-letters")
+    swipe(0.5, 0.75, 0.5, 0.35, 900)
+    shot("22f-letters-scrolled")
+    swipe(0.5, 0.75, 0.5, 0.35, 900)
+    shot("22g-letters-scrolled2")
+    back("letters-back")
+    tap_label("dock-mine-tools", ["我的"], required=False)
+    tap_label_scroll("open-tools", ["工具"], wait=3)
+    shot("22h-tools")
+    swipe(0.5, 0.75, 0.5, 0.35, 900)
+    shot("22i-tools-scrolled")
+    swipe(0.5, 0.75, 0.5, 0.35, 900)
+    shot("22j-tools-scrolled2")
+    back("tools-back")
+    shot("22k-after-tools-back")
     rec.stop()
 
     rec = Rec("seg4-settings-model-theme-permissions")
