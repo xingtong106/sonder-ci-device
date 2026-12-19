@@ -1,0 +1,78 @@
+name: Sonder xingtong universal acceptance check
+
+# CI acceptance of Sonder 星瞳版 universal APK (arm64+x86_64, same file
+# as installed on phone) on x86_64 emulator. Evidence (segmented
+# screenrecord, screenshots, UI dumps, logcat) uploads as artifact.
+# APK fetched from short-lived link via workflow_dispatch input,
+# sha256-verified, never committed. No real accounts/private data.
+
+on:
+  workflow_dispatch:
+    inputs:
+      apk_url_b64:
+        description: "Base64 direct URL of Sonder universal APK (required)"
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  sonder:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [google_apis_playstore, google_apis]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Enable KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' \
+            | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+          ls -l /dev/kvm
+
+      - name: Download and hash-verify APK
+        env:
+          INPUT_B64: ${{ inputs.apk_url_b64 }}
+        run: |
+          B64="$INPUT_B64"
+          if [ -z "$B64" ]; then echo "apk_url_b64 required"; exit 1; fi
+          URL=$(echo "$B64" | base64 -d)
+          curl -fL --retry 3 -o /tmp/app.apk "$URL"
+          ls -lh /tmp/app.apk
+          echo "e0131c8e2b4f1541a40c949476bb6fb0699551c30887468f07471d6ec174bf1a  /tmp/app.apk" \
+            | sha256sum -c -
+
+      - name: Run acceptance walk on emulator (${{ matrix.target }})
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 34
+          target: ${{ matrix.target }}
+          arch: x86_64
+          profile: pixel_6
+          ram-size: 4096M
+          heap-size: 1024M
+          disk-size: 8192M
+          emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none
+          disable-animations: true
+          script: |
+            adb shell getprop ro.product.cpu.abilist
+            python3 scripts/sonder_check.py evidence /tmp/app.apk
+            rc=$?
+            echo "walk exit=$rc" | tee evidence/walk-exit.txt
+            ls -lh evidence
+            exit $rc
+
+      - name: Upload evidence artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: sonder-evidence-${{ matrix.target }}-${{ github.run_number }}
+          path: evidence/
+          retention-days: 14
