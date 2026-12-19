@@ -148,12 +148,23 @@ def dismiss_overlay():
         time.sleep(1.5)
 
 def foreground_ok():
-    r = sh("dumpsys window windows | grep -E 'mCurrentFocus|mFocusedApp' | head -5")
-    return PKG in (r.stdout or "")
+    # r6 lesson: 'dumpsys window windows | grep mCurrentFocus' returned
+    # no PKG on API34 emulator while app was visibly foreground
+    # (miss xml package=com.yulan.uireplicate, miss png = work page).
+    # Use resumed-activity + uiautomator package as primary signals.
+    r = sh("dumpsys activity activities | grep -E 'ResumedActivity|mResumedActivity|topResumedActivity' | head -5")
+    if PKG in (r.stdout or ""):
+        return True
+    r = sh("dumpsys window | grep -E 'mCurrentFocus|mFocusedApp' | head -5")
+    if PKG in (r.stdout or ""):
+        return True
+    xml = dump()
+    return f'package="{PKG}"' in xml
 
 def relaunch(work_id=None):
     # Pre-confirm immersive hint so HideSystemBars pages never show the
     # "Viewing full screen / Got it" banner mid-recording (r4 axia-01 P0).
+    adb("wait-for-device", timeout=120)
     sh("settings put secure immersive_mode_confirmations confirmed")
     sh(f"am force-stop {PKG}")
     time.sleep(1)
