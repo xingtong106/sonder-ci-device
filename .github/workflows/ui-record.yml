@@ -1,4 +1,7 @@
 name: ui-replicate record 12 works
+
+# Disposable CI emulator: install APK, record each work (low-res),
+# upload recordings+screenshots as artifact. No real accounts/data.
 on:
   workflow_dispatch:
     inputs:
@@ -6,25 +9,31 @@ on:
         description: "Direct URL of app-debug.apk (Release asset)"
         required: true
         type: string
+
 permissions:
   contents: read
+
 jobs:
   record:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
+
       - name: Enable KVM
         run: |
-          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' \
+            | sudo tee /etc/udev/rules.d/99-kvm4all.rules
           sudo udevadm control --reload-rules
           sudo udevadm trigger --name-match=kvm
           ls -l /dev/kvm
+
       - name: Download APK
         run: |
           curl -fL --retry 3 -o app.apk "${{ inputs.apk_url }}"
           ls -lh app.apk
           sha256sum app.apk
+
       - name: Emulator record
         uses: reactivecircus/android-emulator-runner@v2
         with:
@@ -37,9 +46,11 @@ jobs:
           script: |
             adb wait-for-device
             adb shell getprop ro.product.model
+            adb shell getprop ro.build.version.sdk
             adb install -r app.apk
             python3 scripts/record_works.py evidence
             ls -lh evidence
+
       - name: Upload recordings
         if: always()
         uses: actions/upload-artifact@v4
@@ -47,3 +58,4 @@ jobs:
           name: ui-replicate-recordings-${{ github.run_number }}
           path: evidence/
           retention-days: 14
+          if-no-files-found: error
