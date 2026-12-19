@@ -3,6 +3,9 @@
 Low-res screenrecord (540 wide) + screenshot per work, into evidence/.
 Navigation: uiautomator dump -> find exact title text -> tap its centre;
 scroll the list when a title is not yet visible. Back key returns to list.
+Gestures are per-work real taps/drags/long-presses on each control
+(fractions of screen w/h), so interaction motion is actually evidenced;
+works with an in-page auto-demo also play it during the recording.
 """
 import os, re, subprocess, sys, time, xml.etree.ElementTree as ET
 
@@ -47,6 +50,74 @@ def find_title(xml, title):
                 return ((x1 + x2) // 2, (y1 + y2) // 2)
     return None
 
+# Per-work gesture scripts: (kind, x1, y1, x2, y2, ms, wait_after_s)
+# kind: tap / drag (swipe) / hold (same-point swipe = long press).
+# Coordinates are fractions of screen width/height (Nexus 6 profile).
+GESTURES = {
+    "guanmo-ferrofluid-switch": [
+        ("tap", 0.50, 0.42, None, None, 0, 2.2),   # dark -> light
+        ("tap", 0.50, 0.42, None, None, 0, 2.2),   # light -> dark
+    ],
+    "guanmo-flux": [
+        ("tap", 0.25, 0.36, None, None, 0, 1.6),   # 01 Liquid Switch
+        ("tap", 0.25, 0.36, None, None, 0, 1.4),
+        ("tap", 0.62, 0.36, None, None, 0, 1.4),   # 02 Lens Tabs -> home
+        ("tap", 0.88, 0.36, None, None, 0, 1.4),   # 02 Lens Tabs -> heart
+        ("drag", 0.36, 0.68, 0.16, 0.70, 700, 1.2),  # 03 Elastic Slider drag left
+        ("drag", 0.16, 0.70, 0.40, 0.66, 700, 1.6),  # 03 drag right + release bounce
+        ("hold", 0.75, 0.68, None, None, 1900, 1.6),  # 04 Hold to Unlock long press
+        ("tap", 0.75, 0.68, None, None, 0, 1.2),   # reset unlock
+    ],
+    "guanmo-black-coal": [
+        ("tap", 0.56, 0.44, None, None, 0, 1.8),   # poke coal -> jump + hearts
+        ("tap", 0.20, 0.83, None, None, 0, 2.4),   # 喂它吃星星
+        ("tap", 0.50, 0.83, None, None, 0, 1.8),   # 陪它玩
+        ("tap", 0.80, 0.83, None, None, 0, 2.0),   # 哄它睡
+        ("tap", 0.80, 0.83, None, None, 0, 1.2),   # 叫醒它
+    ],
+    "guanmo-ui-moments": [
+        ("tap", 0.27, 0.24, None, None, 0, 1.3),   # Ink Switch
+        ("tap", 0.73, 0.24, None, None, 0, 1.3),   # Breath Orb pause
+        ("tap", 0.73, 0.24, None, None, 0, 1.0),   # Breath Orb resume
+        ("drag", 0.27, 0.44, 0.27, 0.52, 600, 1.4),  # Elastic String pull + release
+        ("tap", 0.73, 0.44, None, None, 0, 1.3),   # Jelly Cube
+        ("tap", 0.27, 0.64, None, None, 0, 1.4),   # Paper Plane send
+        ("tap", 0.73, 0.64, None, None, 0, 2.0),   # Download Ring
+        ("drag", 0.50, 0.78, 0.50, 0.30, 500, 1.2),  # scroll to last row
+        ("tap", 0.24, 0.78, None, None, 0, 1.4),   # Like Burst
+        ("drag", 0.60, 0.78, 0.90, 0.78, 800, 1.4),  # Scrub Wave drag
+    ],
+}
+# Recording length per work (s): gesture scripts + auto-demo need room.
+DURATIONS = {
+    "guanmo-ferrofluid-switch": 12,
+    "guanmo-flux": 20,
+    "guanmo-black-coal": 16,
+    "guanmo-ui-moments": 22,
+}
+
+def run_gestures(wid, w, h):
+    script = GESTURES.get(wid)
+    if not script:
+        # Generic fallback: centre tap + two swipes.
+        sh(f"input tap {w//2} {h//2}")
+        time.sleep(2)
+        sh(f"input swipe {int(w*0.7)} {h//2} {int(w*0.3)} {h//2} 500")
+        time.sleep(2)
+        sh(f"input swipe {w//2} {int(h*0.65)} {w//2} {int(h*0.4)} 500")
+        time.sleep(2)
+        return
+    for kind, x1, y1, x2, y2, ms, wait in script:
+        px, py = int(w * x1), int(h * y1)
+        if kind == "tap":
+            sh(f"input tap {px} {py}")
+        elif kind == "hold":
+            sh(f"input swipe {px} {py} {px} {py} {ms}")
+        else:  # drag
+            sh(f"input swipe {px} {py} {int(w * x2)} {int(h * y2)} {ms}")
+        print(f"  gesture {wid} {kind} ({x1},{y1})", flush=True)
+        time.sleep(wait)
+
 def screen_size():
     r = sh("wm size")
     m = re.search(r"(\d+)x(\d+)", r.stdout or "")
@@ -77,17 +148,15 @@ def main():
             continue
         sh(f"input tap {pos[0]} {pos[1]}")
         time.sleep(2.5)
-        # record 10s low-res while poking: centre tap + two swipes
+        # Record low-res while running the per-work gesture script
+        # (real taps/drags/long-presses per control) + in-page auto-demo.
+        dur = DURATIONS.get(wid, 10)
         rec = subprocess.Popen(
             ["adb", "shell", "screenrecord", "--size", f"{rec_w}x{rec_h}",
-             "--bit-rate", "1500000", "--time-limit", "10", f"/sdcard/{wid}.mp4"])
-        time.sleep(2)
-        sh(f"input tap {w//2} {h//2}")
-        time.sleep(2)
-        sh(f"input swipe {int(w*0.7)} {h//2} {int(w*0.3)} {h//2} 500")
-        time.sleep(2)
-        sh(f"input swipe {w//2} {int(h*0.65)} {w//2} {int(h*0.4)} 500")
-        rec.wait(timeout=30)
+             "--bit-rate", "1500000", "--time-limit", str(dur), f"/sdcard/{wid}.mp4"])
+        time.sleep(1.5)
+        run_gestures(wid, w, h)
+        rec.wait(timeout=dur + 30)
         time.sleep(1)
         adb("pull", f"/sdcard/{wid}.mp4", os.path.join(OUT, f"{wid}.mp4"))
         with open(os.path.join(OUT, f"{wid}.png"), "wb") as f:
