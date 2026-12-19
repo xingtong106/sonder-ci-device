@@ -17,6 +17,14 @@ Hard rules now:
   exit code is non-zero if any FAIL was recorded.
 - Full logcat is captured from before launch (cleared first) to the
   end/abort, not just a tail; logcat-tail.txt is derived from it.
+- System ANR/crash dialogs are dismissed before every step (run
+  50489145552: "Pixel Launcher isn't responding" covered the invite
+  page for the whole walk; foreground checks still passed because
+  Sonder stayed resumed underneath, and all 26 FAILs were the
+  dialog, not the app). Detection is by dialog title text in a UI
+  dump; first tap Wait and let it recover, if the same dialog is
+  back (or Wait is absent) tap Close app. A dialog naming Sonder
+  itself is a real app ANR/crash and is recorded as FAIL.
 """
 import hashlib, os, re, subprocess, sys, time, traceback
 
@@ -32,6 +40,10 @@ CURRENT_REC = None
 LOGCAT_PROC = None
 LOGCAT_FILE = None
 FINALIZED = False
+LAST_DIALOG_CHECK = 0.0     # monotonic ts of last clean dialog check
+LAST_ANR_TITLE = ""         # dialog we last tapped Wait on
+LAST_ANR_WAIT_TS = 0.0
+OURS_ANR_REPORTED = False
 
 
 class WalkAbort(Exception):
@@ -79,7 +91,13 @@ def foreground():
 
 
 def require_foreground(step, timeout=0):
-    """Abort the walk unless PKG is foreground with a live pid."""
+    """Abort the walk unless PKG is foreground with a live pid.
+
+    A system ANR dialog can cover the app while it stays resumed
+    underneath (run 50489145552), so foreground alone is not
+    enough: clear any system dialog first, every step.
+    """
+    dismiss_system_dialogs(step)
     deadline = time.time() + timeout
     while True:
         in_fg, pid, lines = foreground()
@@ -88,6 +106,7 @@ def require_foreground(step, timeout=0):
             return pid
         if time.time() >= deadline:
             break
+        dismiss_system_dialogs(step + "-retry", force=True)
         time.sleep(2)
     fail(f"[{step}] {PKG} not foreground (pid={pid or 'none'}); "
          f"focus={lines}")
@@ -104,6 +123,8 @@ def relaunch(step):
 
 # ---------------------------------------------------------------- evidence
 def shot(name, check_fg=True):
+    if EXPECT_APP and check_fg:
+        dismiss_system_dialogs("shot-" + name)
     p = os.path.join(OUT, name + ".png")
     r = subprocess.run(["adb", "exec-out", "screencap", "-p"],
                        capture_output=True)
@@ -152,6 +173,92 @@ def nodes(xml):
     return out
 
 
+# ------------------------------------------------------- system dialogs
+ANR_TITLE = re.compile(
+    r"isn't responding|is not responding|has stopped|keeps stopping"
+    r"|无响应|已停止运行|反复停止", re.I)
+WAIT_BUTTONS = ("Wait", "等待")
+CLOSE_BUTTONS = ("Close app", "Close", "OK", "关闭应用", "关闭", "确定")
+
+
+def ui_dump_raw():
+    sh("uiautomator dump /sdcard/ui-dialog.xml", timeout=60)
+    _, xml = adb("shell", "cat", "/sdcard/ui-dialog.xml")
+    return xml
+
+
+def find_system_dialog(xml):
+    """Return (title, candidates) if a system ANR/crash dialog is up."""
+    cands = nodes(xml)
+    for label, *_ in cands:
+        if ANR_TITLE.search(label):
+            return label, cands
+    return None, cands
+
+
+def dismiss_system_dialogs(step, max_rounds=4, force=False):
+    """Clear Pixel Launcher-style ANR dialogs; True when screen is clean.
+
+    First sighting: tap Wait, give it time to recover. Same dialog
+    back within 3 minutes (Wait did not fix it), or no Wait button:
+    tap Close app. After a Close that took Sonder down with it,
+    relaunch and re-verify foreground. Bounded rounds; a dialog
+    that survives all of them is a FAIL, never silently walked past.
+    """
+    global LAST_DIALOG_CHECK, LAST_ANR_TITLE, LAST_ANR_WAIT_TS
+    global OURS_ANR_REPORTED
+    if not force and time.monotonic() - LAST_DIALOG_CHECK < 2.5:
+        return True
+    for rnd in range(max_rounds):
+        title, cands = find_system_dialog(ui_dump_raw())
+        if title is None:
+            LAST_DIALOG_CHECK = time.monotonic()
+            if rnd:
+                log(f"system dialog cleared [{step}] after {rnd} tap(s)")
+                if EXPECT_APP:
+                    in_fg, pid, _ = foreground()
+                    if not (in_fg and pid):
+                        log(f"app not foreground after dialog [{step}] "
+                            f"(pid={pid or 'none'}); relaunching")
+                        relaunch(step + "-after-dialog")
+            return True
+        labels = [c[0] for c in cands]
+        log(f"system dialog [{step}] round={rnd}: {title!r} "
+            f"buttons={[l for l in labels if l in WAIT_BUTTONS + CLOSE_BUTTONS]}")
+        if ("Sonder" in title or PKG in title) and not OURS_ANR_REPORTED:
+            OURS_ANR_REPORTED = True
+            fail(f"[{step}] Sonder itself ANR/crashed: {title!r}")
+        wait_btn = next((c for c in cands if c[0] in WAIT_BUTTONS), None)
+        close_btn = next((c for c in cands if c[0] in CLOSE_BUTTONS), None)
+        waited_recently = (title == LAST_ANR_TITLE
+                           and time.monotonic() - LAST_ANR_WAIT_TS < 180)
+        if wait_btn and not waited_recently and rnd == 0:
+            btn, action = wait_btn, "Wait"
+            LAST_ANR_TITLE, LAST_ANR_WAIT_TS = title, time.monotonic()
+        elif close_btn:
+            btn, action = close_btn, "Close app"
+            LAST_ANR_TITLE = ""
+        elif wait_btn:
+            btn, action = wait_btn, "Wait"
+            LAST_ANR_TITLE, LAST_ANR_WAIT_TS = title, time.monotonic()
+        else:
+            log(f"system dialog [{step}]: no Wait/Close button in "
+                f"{labels[:10]}; waiting for it to clear")
+            time.sleep(3)
+            continue
+        log(f"tap {action} for system dialog [{step}] @({btn[1]},{btn[2]})")
+        sh(f"input tap {btn[1]} {btn[2]}")
+        time.sleep(5 if action == "Wait" else 3)
+    title, _ = find_system_dialog(ui_dump_raw())
+    if title is None:
+        LAST_DIALOG_CHECK = time.monotonic()
+        log(f"system dialog cleared [{step}] after {max_rounds} tap(s)")
+        return True
+    fail(f"[{step}] system dialog persists after {max_rounds} "
+         f"dismissals: {title!r}")
+    return False
+
+
 # ---------------------------------------------------------------- actions
 def tap_xy(x, y, why):
     require_foreground("tap-" + why)
@@ -164,6 +271,11 @@ def tap_label(name, substrings, wait=2.2, required=True, quiet=False):
     """Tap by semantics label only; no coordinate fallback, ever."""
     require_foreground(name + "-before")
     xml, _ = dump("pre-" + name)
+    if find_system_dialog(xml)[0] is not None:
+        # Dialog landed between the foreground check and this dump:
+        # clear it and re-dump instead of failing every label.
+        dismiss_system_dialogs(name + "-pre-dump", force=True)
+        xml, _ = dump("pre-" + name)
     cands = nodes(xml)
     for s in substrings:
         hits = [c for c in cands if c[0] == s] or \
