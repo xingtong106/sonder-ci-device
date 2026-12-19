@@ -99,13 +99,13 @@ DURATIONS = {
 def run_gestures(wid, w, h):
     script = GESTURES.get(wid)
     if not script:
-        # Generic fallback: centre tap + two swipes.
+        # Generic fallback: NO swipes. r2 root cause: generic swipe-up
+        # triggered immersive "Viewing full screen / Got it" overlay,
+        # which then blocked uiautomator title search for works 2-12.
+        # Auto-demo plays by itself; one centre tap only.
+        time.sleep(3)
         sh(f"input tap {w//2} {h//2}")
-        time.sleep(2)
-        sh(f"input swipe {int(w*0.7)} {h//2} {int(w*0.3)} {h//2} 500")
-        time.sleep(2)
-        sh(f"input swipe {w//2} {int(h*0.65)} {w//2} {int(h*0.4)} 500")
-        time.sleep(2)
+        time.sleep(4)
         return
     for kind, x1, y1, x2, y2, ms, wait in script:
         px, py = int(w * x1), int(h * y1)
@@ -123,18 +123,35 @@ def screen_size():
     m = re.search(r"(\d+)x(\d+)", r.stdout or "")
     return (int(m.group(1)), int(m.group(2))) if m else (1080, 2400)
 
+def dismiss_overlay():
+    """Tap 'Got it' on immersive fullscreen hint if present."""
+    for _ in range(3):
+        xml = dump()
+        pos = find_title(xml, "Got it")
+        if not pos:
+            return
+        print("dismiss fullscreen overlay", flush=True)
+        sh(f"input tap {pos[0]} {pos[1]}")
+        time.sleep(1.5)
+
+def relaunch():
+    sh(f"am force-stop {PKG}")
+    time.sleep(1)
+    relaunch()
+    dismiss_overlay()
+
 def main():
     os.makedirs(OUT, exist_ok=True)
     w, h = screen_size()
     print(f"device screen {w}x{h}", flush=True)
     print(sh("getprop ro.product.model").stdout.strip(),
           sh("getprop ro.build.version.sdk").stdout.strip(), flush=True)
-    sh(f"monkey -p {PKG} -c android.intent.category.LAUNCHER 1")
-    time.sleep(4)
+    relaunch()
     rec_w = 540
     rec_h = int(h * rec_w / w) // 2 * 2
     report = []
     for wid, title in WORKS:
+        relaunch()  # deterministic list state per work, no back/scroll drift
         pos = None
         for attempt in range(8):
             pos = find_title(dump(), title)
@@ -144,6 +161,11 @@ def main():
             time.sleep(1.2)
         if not pos:
             print(f"MISS {wid} title not found", flush=True)
+            with open(os.path.join(OUT, f"{wid}-miss.xml"), "w") as f:
+                f.write(dump())
+            with open(os.path.join(OUT, f"{wid}-miss.png"), "wb") as f:
+                f.write(subprocess.run(["adb", "exec-out", "screencap", "-p"],
+                                       capture_output=True).stdout)
             report.append(f"{wid} MISS")
             continue
         sh(f"input tap {pos[0]} {pos[1]}")
@@ -166,12 +188,7 @@ def main():
             if os.path.exists(os.path.join(OUT, f"{wid}.mp4")) else 0
         print(f"OK {wid} mp4={size}B", flush=True)
         report.append(f"{wid} OK mp4={size}B")
-        sh("input keyevent 4")  # back to list
-        time.sleep(1.5)
-        # scroll back to top for deterministic next search
-        for _ in range(4):
-            sh(f"input swipe {w//2} {int(h*0.3)} {w//2} {int(h*0.85)} 300")
-        time.sleep(1)
+        dismiss_overlay()  # next iteration relaunches anyway
     with open(os.path.join(OUT, "report.txt"), "w") as f:
         f.write("\n".join(report) + "\n")
     ok = sum(1 for r in report if " OK " in r)
