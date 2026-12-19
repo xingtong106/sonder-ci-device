@@ -174,41 +174,20 @@ def main():
     report = []
     for wid, title in WORKS:
         relaunch(wid)  # deep-link straight to work page (MainActivity work extra)
-        pos = None
-        for attempt in range(8):
-            pos = find_title(dump(), title)
-            if pos:
-                break
-            sh(f"input swipe {w//2} {int(h*0.8)} {w//2} {int(h*0.35)} 400")
-            time.sleep(1.2)
-        if not pos:
-            print(f"MISS {wid} title not found", flush=True)
+        # r5 lesson: deep-link lands ON the work page, so the list title
+        # never exists there; searching/tapping it MISSed all 12 and the
+        # miss-swipes disturbed auto-demo state. Verify foreground only.
+        time.sleep(3.8)  # back capsule auto-hides after 2.4s
+        dismiss_overlay()
+        if not foreground_ok():
+            print(f"FAIL {wid} app not foreground", flush=True)
             with open(os.path.join(OUT, f"{wid}-miss.xml"), "w") as f:
                 f.write(dump())
             with open(os.path.join(OUT, f"{wid}-miss.png"), "wb") as f:
                 f.write(subprocess.run(["adb", "exec-out", "screencap", "-p"],
                                        capture_output=True).stdout)
-            report.append(f"{wid} MISS")
-            continue
-        # Tap, then VERIFY the work actually opened (r4 axia-03/aurora:
-        # whole recording was the launcher desktop yet reported OK).
-        opened = False
-        for attempt in range(3):
-            sh(f"input tap {pos[0]} {pos[1]}")
-            # Back capsule auto-hides after 2.4s; wait past it so it is
-            # never in frame, then check focus + banner.
-            time.sleep(3.8)
-            dismiss_overlay()
-            if foreground_ok():
-                opened = True
-                break
-            print(f"RETRY {wid} not foreground (attempt {attempt+1})", flush=True)
             with open(os.path.join(OUT, f"{wid}-logcat.txt"), "w") as f:
                 f.write(sh("logcat -d -t 300 | grep -iE 'AndroidRuntime|FATAL|uireplicate' | tail -80").stdout or "")
-            relaunch()
-            pos = find_title(dump(), title) or pos
-        if not opened:
-            print(f"FAIL {wid} app not foreground after retries", flush=True)
             report.append(f"{wid} FAIL not-foreground")
             continue
         # Record low-res while running the per-work gesture script
