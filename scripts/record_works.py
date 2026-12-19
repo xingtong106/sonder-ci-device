@@ -137,7 +137,8 @@ def dismiss_overlay():
 def relaunch():
     sh(f"am force-stop {PKG}")
     time.sleep(1)
-    relaunch()
+    sh(f"am start -n {PKG}/.MainActivity")
+    time.sleep(3)
     dismiss_overlay()
 
 def main():
