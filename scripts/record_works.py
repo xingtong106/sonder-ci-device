@@ -23,7 +23,7 @@ WORKS = [
     ("guanmo-ferrofluid-switch", "暗模式磁流体开关"),
     ("guanmo-flux", "Flux 液态玻璃四控件"),
     ("guanmo-black-coal", "黑煤球 UI"),
-    ("guanmo-ui-moments", "UI Moments 代表件"),
+    ("guanmo-ui-moments", "UI Moments 图鉴 36 原创"),
 ]
 
 def adb(*a, timeout=60):
@@ -54,9 +54,19 @@ def find_title(xml, title):
 # kind: tap / drag (swipe) / hold (same-point swipe = long press).
 # Coordinates are fractions of screen width/height (Nexus 6 profile).
 GESTURES = {
+    # axia 01-04: auto-demo plays; 04 needs a real swipe up/down.
+    # No centre tap (r4: tap/swipe triggered immersive banner / disturbed state).
+    "axia-01-ai-input": [],
+    "axia-02-recap": [],
+    "axia-03-status-menu": [],  # full auto cycle members->menu->Idle->nav (6.4s)
+    "axia-04-wabi": [
+        ("drag", 0.50, 0.82, 0.50, 0.30, 900, 4.5),  # swipe up: ball rises/bursts
+        ("drag", 0.50, 0.30, 0.50, 0.82, 900, 4.0),  # swipe down: reverse
+    ],
     "guanmo-ferrofluid-switch": [
-        ("tap", 0.50, 0.42, None, None, 0, 2.2),   # dark -> light
-        ("tap", 0.50, 0.42, None, None, 0, 2.2),   # light -> dark
+        # r4 返修后开关垂直居中（约 0.60h）；进页自动轮演先行，点按接管。
+        ("tap", 0.50, 0.60, None, None, 0, 2.4),   # toggle (1.15s morph)
+        ("tap", 0.50, 0.60, None, None, 0, 2.4),   # toggle back
     ],
     "guanmo-flux": [
         ("tap", 0.25, 0.36, None, None, 0, 1.6),   # 01 Liquid Switch
@@ -69,27 +79,32 @@ GESTURES = {
         ("tap", 0.75, 0.68, None, None, 0, 1.2),   # reset unlock
     ],
     "guanmo-black-coal": [
-        ("tap", 0.56, 0.44, None, None, 0, 1.8),   # poke coal -> jump + hearts
-        ("tap", 0.20, 0.83, None, None, 0, 2.4),   # 喂它吃星星
-        ("tap", 0.50, 0.83, None, None, 0, 1.8),   # 陪它玩
-        ("tap", 0.80, 0.83, None, None, 0, 2.0),   # 哄它睡
-        ("tap", 0.80, 0.83, None, None, 0, 1.2),   # 叫醒它
+        # r4 返修后舞台占满、按钮贴底（约 0.92h）；进页自动轮演
+        # 戳→喂→玩→睡→醒先行，点按接管。
+        ("tap", 0.55, 0.48, None, None, 0, 1.8),   # poke coal -> jump + hearts
+        ("tap", 0.20, 0.92, None, None, 0, 2.6),   # 喂它吃星星
+        ("tap", 0.50, 0.92, None, None, 0, 1.8),   # 陪它玩
+        ("tap", 0.80, 0.92, None, None, 0, 2.2),   # 哄它睡
+        ("tap", 0.80, 0.92, None, None, 0, 1.2),   # 叫醒它
     ],
     "guanmo-ui-moments": [
-        ("tap", 0.27, 0.24, None, None, 0, 1.3),   # Ink Switch
-        ("tap", 0.73, 0.24, None, None, 0, 1.3),   # Breath Orb pause
-        ("tap", 0.73, 0.24, None, None, 0, 1.0),   # Breath Orb resume
-        ("drag", 0.27, 0.44, 0.27, 0.52, 600, 1.4),  # Elastic String pull + release
-        ("tap", 0.73, 0.44, None, None, 0, 1.3),   # Jelly Cube
-        ("tap", 0.27, 0.64, None, None, 0, 1.4),   # Paper Plane send
-        ("tap", 0.73, 0.64, None, None, 0, 2.0),   # Download Ring
-        ("drag", 0.50, 0.78, 0.50, 0.30, 500, 1.2),  # scroll to last row
-        ("tap", 0.24, 0.78, None, None, 0, 1.4),   # Like Burst
-        ("drag", 0.60, 0.78, 0.90, 0.78, 800, 1.4),  # Scrub Wave drag
+        # r4 返修后图鉴框架（顶栏/标题/页签/搜索）占上部，
+        # 前排三行约 0.43/0.64/0.85h；进页自动轮演先行。
+        ("tap", 0.27, 0.43, None, None, 0, 1.3),   # Ink Switch
+        ("drag", 0.27, 0.64, 0.27, 0.70, 600, 1.6),  # Elastic String pull + release
+        ("tap", 0.73, 0.64, None, None, 0, 1.6),   # Jelly Cube
+        ("tap", 0.27, 0.85, None, None, 0, 1.6),   # Like Burst
+        ("drag", 0.55, 0.85, 0.88, 0.85, 800, 1.4),  # Scrub Wave drag
+        ("drag", 0.50, 0.78, 0.50, 0.30, 500, 1.2),  # scroll gallery
+        ("drag", 0.50, 0.78, 0.50, 0.30, 500, 1.2),  # scroll more (36 cards)
     ],
 }
 # Recording length per work (s): gesture scripts + auto-demo need room.
 DURATIONS = {
+    "axia-01-ai-input": 9,
+    "axia-02-recap": 13,
+    "axia-03-status-menu": 15,
+    "axia-04-wabi": 17,
     "guanmo-ferrofluid-switch": 12,
     "guanmo-flux": 20,
     "guanmo-black-coal": 16,
@@ -98,14 +113,12 @@ DURATIONS = {
 
 def run_gestures(wid, w, h):
     script = GESTURES.get(wid)
+    if script is None:
+        # Generic fallback: NO taps/swipes (immersive banner trigger).
+        time.sleep(7)
+        return
     if not script:
-        # Generic fallback: NO swipes. r2 root cause: generic swipe-up
-        # triggered immersive "Viewing full screen / Got it" overlay,
-        # which then blocked uiautomator title search for works 2-12.
-        # Auto-demo plays by itself; one centre tap only.
-        time.sleep(3)
-        sh(f"input tap {w//2} {h//2}")
-        time.sleep(4)
+        time.sleep(7)  # auto-demo only
         return
     for kind, x1, y1, x2, y2, ms, wait in script:
         px, py = int(w * x1), int(h * y1)
@@ -134,10 +147,18 @@ def dismiss_overlay():
         sh(f"input tap {pos[0]} {pos[1]}")
         time.sleep(1.5)
 
-def relaunch():
+def foreground_ok():
+    r = sh("dumpsys window windows | grep -E 'mCurrentFocus|mFocusedApp' | head -5")
+    return PKG in (r.stdout or "")
+
+def relaunch(work_id=None):
+    # Pre-confirm immersive hint so HideSystemBars pages never show the
+    # "Viewing full screen / Got it" banner mid-recording (r4 axia-01 P0).
+    sh("settings put secure immersive_mode_confirmations confirmed")
     sh(f"am force-stop {PKG}")
     time.sleep(1)
-    sh(f"am start -n {PKG}/.MainActivity")
+    extra = f" --es work {work_id}" if work_id else ""
+    sh(f"am start -n {PKG}/.MainActivity{extra}")
     time.sleep(3)
     dismiss_overlay()
 
@@ -148,11 +169,11 @@ def main():
     print(sh("getprop ro.product.model").stdout.strip(),
           sh("getprop ro.build.version.sdk").stdout.strip(), flush=True)
     relaunch()
-    rec_w = 540
+    rec_w = 720  # r4 540/1.5M starved encoder; 720/6M keeps motion frames
     rec_h = int(h * rec_w / w) // 2 * 2
     report = []
     for wid, title in WORKS:
-        relaunch()  # deterministic list state per work, no back/scroll drift
+        relaunch(wid)  # deep-link straight to work page (MainActivity work extra)
         pos = None
         for attempt in range(8):
             pos = find_title(dump(), title)
@@ -169,14 +190,33 @@ def main():
                                        capture_output=True).stdout)
             report.append(f"{wid} MISS")
             continue
-        sh(f"input tap {pos[0]} {pos[1]}")
-        time.sleep(2.5)
+        # Tap, then VERIFY the work actually opened (r4 axia-03/aurora:
+        # whole recording was the launcher desktop yet reported OK).
+        opened = False
+        for attempt in range(3):
+            sh(f"input tap {pos[0]} {pos[1]}")
+            # Back capsule auto-hides after 2.4s; wait past it so it is
+            # never in frame, then check focus + banner.
+            time.sleep(3.8)
+            dismiss_overlay()
+            if foreground_ok():
+                opened = True
+                break
+            print(f"RETRY {wid} not foreground (attempt {attempt+1})", flush=True)
+            with open(os.path.join(OUT, f"{wid}-logcat.txt"), "w") as f:
+                f.write(sh("logcat -d -t 300 | grep -iE 'AndroidRuntime|FATAL|uireplicate' | tail -80").stdout or "")
+            relaunch()
+            pos = find_title(dump(), title) or pos
+        if not opened:
+            print(f"FAIL {wid} app not foreground after retries", flush=True)
+            report.append(f"{wid} FAIL not-foreground")
+            continue
         # Record low-res while running the per-work gesture script
         # (real taps/drags/long-presses per control) + in-page auto-demo.
         dur = DURATIONS.get(wid, 10)
         rec = subprocess.Popen(
             ["adb", "shell", "screenrecord", "--size", f"{rec_w}x{rec_h}",
-             "--bit-rate", "1500000", "--time-limit", str(dur), f"/sdcard/{wid}.mp4"])
+             "--bit-rate", "6000000", "--time-limit", str(dur), f"/sdcard/{wid}.mp4"])
         time.sleep(1.5)
         run_gestures(wid, w, h)
         rec.wait(timeout=dur + 30)
@@ -187,8 +227,10 @@ def main():
                                    capture_output=True).stdout)
         size = os.path.getsize(os.path.join(OUT, f"{wid}.mp4")) \
             if os.path.exists(os.path.join(OUT, f"{wid}.mp4")) else 0
-        print(f"OK {wid} mp4={size}B", flush=True)
-        report.append(f"{wid} OK mp4={size}B")
+        # Tiny mp4 = static/desktop recording, never report OK (r4 lesson).
+        status = "OK" if size > 60000 else "FAIL tiny-mp4"
+        print(f"{status} {wid} mp4={size}B", flush=True)
+        report.append(f"{wid} {status} mp4={size}B")
         dismiss_overlay()  # next iteration relaunches anyway
     with open(os.path.join(OUT, "report.txt"), "w") as f:
         f.write("\n".join(report) + "\n")
