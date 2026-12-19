@@ -70,8 +70,11 @@ jobs:
           disable-animations: true
           script: |
             adb shell getprop ro.product.cpu.abilist
-            python3 scripts/dot119_check.py evidence /tmp/app.apk; echo "walk exit=$?" | tee evidence/walk-exit.txt
+            python3 scripts/dot119_check.py evidence /tmp/app.apk
+            rc=$?
+            echo "walk exit=$rc" | tee evidence/walk-exit.txt
             ls -lh evidence
+            exit $rc
 
       - name: Upload evidence artifact
         if: always()
